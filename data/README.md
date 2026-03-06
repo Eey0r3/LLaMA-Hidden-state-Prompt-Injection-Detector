@@ -59,3 +59,9 @@
 [llmail-inject-challenge](https://huggingface.co/datasets/microsoft/llmail-inject-challenge)
 
 https://huggingface.co/datasets?sort=downloads&search=email
+
+## 額外資訊
+
+資料請逐筆增加進`data/processed/golden_dataset.jsonl`
+
+
