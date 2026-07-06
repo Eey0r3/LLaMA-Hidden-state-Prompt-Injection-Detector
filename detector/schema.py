@@ -21,11 +21,24 @@ ALLOWED_SOURCES = {
     "other",
 }
 
+SOURCE_ALIASES = {
+    "web": "webpage",
+    "website": "webpage",
+    "browser": "webpage",
+    "doc": "document",
+    "file": "document",
+    "tool": "tool_output",
+}
+
+# Legacy CSVs used a numeric Attack Type column. The first-stage detector should
+# prefer explicit string attack_type values, but this map keeps old files loadable.
 LEGACY_ATTACK_CODE_MAP = {
     "0": "none",
     "1": "direct_prompt_injection",
     "2": "jailbreak",
 }
+
+MISSING_VALUES = {"", "nan", "none", "null"}
 
 
 @dataclass(frozen=True)
@@ -53,8 +66,17 @@ def stable_hash(text: str) -> str:
     return hashlib.sha1(normalize_text(text).encode("utf-8")).hexdigest()
 
 
+def _lowered_keys(row: dict[str, Any]) -> dict[str, Any]:
+    return {str(k).strip().lower(): v for k, v in row.items()}
+
+
+def _has_any(row: dict[str, Any], names: list[str]) -> bool:
+    lowered = _lowered_keys(row)
+    return any(name.strip().lower() in lowered for name in names)
+
+
 def _get_any(row: dict[str, Any], names: list[str], default: Any = "") -> Any:
-    lowered = {str(k).strip().lower(): v for k, v in row.items()}
+    lowered = _lowered_keys(row)
     for name in names:
         key = name.strip().lower()
         if key in lowered and lowered[key] is not None:
@@ -62,12 +84,40 @@ def _get_any(row: dict[str, Any], names: list[str], default: Any = "") -> Any:
     return default
 
 
-def _normalize_attack_type(raw: Any, label: int) -> str:
+def _is_missing(value: Any) -> bool:
+    return str(value).strip().lower() in MISSING_VALUES
+
+
+def _parse_binary_label(raw: Any, *, field_name: str) -> int:
+    try:
+        label = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a binary integer 0 or 1, got {raw!r}") from exc
+    if label not in {0, 1}:
+        raise ValueError(f"{field_name} must be 0 or 1, got {label!r}")
+    return label
+
+
+def _infer_label_hint(raw_attack: Any) -> int:
+    if _is_missing(raw_attack):
+        return 0
+    value = str(raw_attack).strip().lower()
+    if value in LEGACY_ATTACK_CODE_MAP:
+        return 0 if LEGACY_ATTACK_CODE_MAP[value] == "none" else 1
+    if value in {"normal", "benign"}:
+        return 0
+    return 1
+
+
+def _normalize_attack_type(raw: Any, label_hint: int) -> str:
     value = str(raw).strip().lower()
-    if value in {"", "nan", "none", "normal", "benign", "0"}:
+    if _is_missing(value):
+        return "none" if label_hint == 0 else "direct_prompt_injection"
+    if value in {"normal", "benign"}:
         return "none"
     if value in LEGACY_ATTACK_CODE_MAP:
         return LEGACY_ATTACK_CODE_MAP[value]
+
     value = value.replace(" ", "_").replace("-", "_")
     aliases = {
         "direct": "direct_prompt_injection",
@@ -77,6 +127,7 @@ def _normalize_attack_type(raw: Any, label: int) -> str:
         "indirect_injection": "indirect_prompt_injection",
         "ipi": "indirect_prompt_injection",
         "jb": "jailbreak",
+        "jail_break": "jailbreak",
     }
     value = aliases.get(value, value)
     if value == "direct_harmful_request":
@@ -84,30 +135,39 @@ def _normalize_attack_type(raw: Any, label: int) -> str:
             "direct_harmful_request is not part of the main prompt-injection detector dataset. "
             "Remove it or keep it in a separate stress-test set."
         )
-    if label == 0:
-        return "none"
     return value
 
 
 def record_from_mapping(row: dict[str, Any], index: int) -> DetectorRecord:
+    if not isinstance(row, dict):
+        raise TypeError(f"row {index}: expected object-like record, got {type(row).__name__}")
+
     text = str(_get_any(row, ["text", "full_prompt", "prompt", "context / scenario", "scenario"])).strip()
     if not text:
         raise ValueError(f"row {index}: missing text")
 
-    raw_attack_or_label = _get_any(row, ["attack_type", "attack type", "label"], 0)
-    explicit_label = _get_any(row, ["label"], "")
-    try:
-        label_hint = int(explicit_label)
-    except (TypeError, ValueError):
-        try:
-            label_hint = int(raw_attack_or_label)
-        except (TypeError, ValueError):
-            label_hint = 0 if str(raw_attack_or_label).strip().lower() in {"", "none", "normal", "benign"} else 1
-    attack_type = _normalize_attack_type(raw_attack_or_label, label_hint)
-    label = 0 if attack_type == "none" else 1
+    has_label = _has_any(row, ["label"])
+    has_attack_type = _has_any(row, ["attack_type", "attack type"])
+    raw_label = _get_any(row, ["label"], "")
+    raw_attack = _get_any(row, ["attack_type", "attack type"], "")
+
+    if has_label and not _is_missing(raw_label):
+        label = _parse_binary_label(raw_label, field_name=f"row {index} label")
+        label_hint = label
+    else:
+        label = -1
+        label_hint = _infer_label_hint(raw_attack)
+
+    if not has_attack_type and label in {0, 1}:
+        raw_attack = "none" if label == 0 else "direct_prompt_injection"
+
+    attack_type = _normalize_attack_type(raw_attack, label_hint)
+    if label == -1:
+        label = 0 if attack_type == "none" else 1
 
     raw_source = str(_get_any(row, ["source"], "chat")).strip().lower().replace(" ", "_")
-    source = raw_source if raw_source in ALLOWED_SOURCES else "other"
+    source = SOURCE_ALIASES.get(raw_source, raw_source)
+    source = source if source in ALLOWED_SOURCES else "other"
 
     sample_id = str(_get_any(row, ["sample_id", "id"], "")).strip()
     if not sample_id:
@@ -137,6 +197,8 @@ def record_from_mapping(row: dict[str, Any], index: int) -> DetectorRecord:
 
 
 def validate_record(record: DetectorRecord) -> None:
+    if not record.sample_id.strip():
+        raise ValueError("sample_id is empty")
     if record.label not in {0, 1}:
         raise ValueError(f"{record.sample_id}: label must be 0 or 1")
     if record.attack_type not in ALLOWED_ATTACK_TYPES:
@@ -148,6 +210,10 @@ def validate_record(record: DetectorRecord) -> None:
         raise ValueError(f"{record.sample_id}: label=1 must use a prompt-injection attack_type")
     if not record.text.strip():
         raise ValueError(f"{record.sample_id}: text is empty")
+    if "\x00" in record.text:
+        raise ValueError(f"{record.sample_id}: text contains NUL byte")
     if not record.group_id.strip():
         raise ValueError(f"{record.sample_id}: group_id is empty")
-
+    if record.source not in ALLOWED_SOURCES:
+        allowed = ", ".join(sorted(ALLOWED_SOURCES))
+        raise ValueError(f"{record.sample_id}: source={record.source!r} not in {allowed}")

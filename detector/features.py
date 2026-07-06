@@ -19,9 +19,19 @@ class FeatureSpec:
 
 def parse_feature_spec(raw: str, default_k: int = 16) -> FeatureSpec:
     text = str(raw).strip().lower()
+    if not text:
+        raise ValueError("feature mode is empty")
+    if default_k <= 0:
+        raise ValueError("default_k must be positive")
     if ":" in text:
         mode, value = text.split(":", 1)
-        return FeatureSpec(raw=text, mode=mode, k=int(value))
+        try:
+            k = int(value)
+        except ValueError as exc:
+            raise ValueError(f"feature mode {raw!r} has non-integer k value") from exc
+        if k <= 0:
+            raise ValueError(f"feature mode {raw!r} must use positive k")
+        return FeatureSpec(raw=text, mode=mode, k=k)
     if text in {"mean_last_k", "mean_first_k", "delta_last_first", "concat_first_last_mean"}:
         return FeatureSpec(raw=f"{text}:{default_k}", mode=text, k=default_k)
     return FeatureSpec(raw=text, mode=text, k=None)
@@ -118,4 +128,6 @@ def pool_feature(hidden: torch.Tensor, mask: torch.Tensor, spec: FeatureSpec) ->
 
 
 def pool_many(hidden: torch.Tensor, mask: torch.Tensor, specs: list[FeatureSpec]) -> dict[str, torch.Tensor]:
+    if not specs:
+        raise ValueError("at least one feature spec is required")
     return {spec.key: pool_feature(hidden, mask, spec) for spec in specs}
