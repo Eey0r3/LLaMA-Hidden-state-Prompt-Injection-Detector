@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import random
 from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -428,6 +429,198 @@ def _leakage_safe_units(records: list[DetectorRecord]) -> tuple[list[int], list[
     return units, labels, record_units
 
 
+
+def _unit_infos(records: list[DetectorRecord], record_units: list[int]) -> list[dict[str, Any]]:
+    grouped: dict[int, list[DetectorRecord]] = defaultdict(list)
+    for record, unit in zip(records, record_units):
+        grouped[unit].append(record)
+
+    infos: list[dict[str, Any]] = []
+    for unit, unit_records in grouped.items():
+        attack_counts = Counter(r.attack_type for r in unit_records)
+        label_counts = Counter(r.label for r in unit_records)
+        dominant_attack = max(sorted(attack_counts), key=lambda name: attack_counts[name])
+        infos.append(
+            {
+                "unit": unit,
+                "records": unit_records,
+                "count": len(unit_records),
+                "attack_counts": attack_counts,
+                "label_counts": label_counts,
+                "dominant_attack": dominant_attack,
+            }
+        )
+    return infos
+
+
+def _required_attack_types(unit_infos: list[dict[str, Any]]) -> set[str]:
+    unit_presence: dict[str, int] = defaultdict(int)
+    for info in unit_infos:
+        for attack_type, count in info["attack_counts"].items():
+            if count > 0:
+                unit_presence[attack_type] += 1
+    return {attack_type for attack_type, count in unit_presence.items() if count >= len(SPLITS)}
+
+
+def _split_has_required_attack_types(
+    splits: dict[str, list[DetectorRecord]],
+    required_attack_types: set[str],
+) -> bool:
+    for split in SPLITS:
+        present = {record.attack_type for record in splits[split]}
+        if not required_attack_types.issubset(present):
+            return False
+    return True
+
+
+def _balanced_split_score(
+    split_counts: dict[str, int],
+    split_attack_counts: dict[str, Counter[str]],
+    split_label_counts: dict[str, Counter[int]],
+    *,
+    target_counts: dict[str, float],
+    target_attack_counts: dict[str, dict[str, float]],
+    target_label_counts: dict[str, dict[int, float]],
+    total_records: int,
+    total_attack_counts: Counter[str],
+    total_label_counts: Counter[int],
+) -> float:
+    score = 0.0
+    for split in SPLITS:
+        score += 2.0 * abs(split_counts[split] - target_counts[split]) / max(1, total_records)
+        over = max(0.0, split_counts[split] - target_counts[split]) / max(1, total_records)
+        score += 8.0 * over * over
+
+        for attack_type, total in total_attack_counts.items():
+            got = split_attack_counts[split].get(attack_type, 0)
+            want = target_attack_counts[split][attack_type]
+            score += 4.0 * abs(got - want) / max(1, total)
+
+        for label, total in total_label_counts.items():
+            got = split_label_counts[split].get(label, 0)
+            want = target_label_counts[split][label]
+            score += 1.5 * abs(got - want) / max(1, total)
+    return score
+
+
+def _assign_units_balanced(
+    records: list[DetectorRecord],
+    record_units: list[int],
+    *,
+    validation_size: float,
+    test_size: float,
+    random_state: int,
+) -> dict[int, str]:
+    ratios = {
+        "train": 1.0 - validation_size - test_size,
+        "validation": validation_size,
+        "test": test_size,
+    }
+    total_records = len(records)
+    total_attack_counts = Counter(r.attack_type for r in records)
+    total_label_counts = Counter(r.label for r in records)
+    target_counts = {split: total_records * ratio for split, ratio in ratios.items()}
+    target_attack_counts = {
+        split: {attack_type: count * ratios[split] for attack_type, count in total_attack_counts.items()}
+        for split in SPLITS
+    }
+    target_label_counts = {
+        split: {label: count * ratios[split] for label, count in total_label_counts.items()}
+        for split in SPLITS
+    }
+
+    infos = _unit_infos(records, record_units)
+    required_attacks = _required_attack_types(infos)
+    attack_rarity = {
+        attack_type: total_records / max(1, count)
+        for attack_type, count in total_attack_counts.items()
+    }
+
+    best_assignment: dict[int, str] | None = None
+    best_score = float("inf")
+    last_error: Exception | None = None
+
+    for attempt in range(200):
+        rng = random.Random(random_state + attempt)
+        ordered = infos[:]
+        rng.shuffle(ordered)
+        ordered.sort(
+            key=lambda info: (
+                attack_rarity.get(info["dominant_attack"], 1.0),
+                info["count"],
+            ),
+            reverse=True,
+        )
+
+        split_counts = {split: 0 for split in SPLITS}
+        split_attack_counts = {split: Counter() for split in SPLITS}
+        split_label_counts = {split: Counter() for split in SPLITS}
+        assignment: dict[int, str] = {}
+
+        for info in ordered:
+            candidate_scores: list[tuple[float, float, str]] = []
+            for split in SPLITS:
+                split_counts[split] += info["count"]
+                split_attack_counts[split].update(info["attack_counts"])
+                split_label_counts[split].update(info["label_counts"])
+                score = _balanced_split_score(
+                    split_counts,
+                    split_attack_counts,
+                    split_label_counts,
+                    target_counts=target_counts,
+                    target_attack_counts=target_attack_counts,
+                    target_label_counts=target_label_counts,
+                    total_records=total_records,
+                    total_attack_counts=total_attack_counts,
+                    total_label_counts=total_label_counts,
+                )
+                fill_ratio = split_counts[split] / max(1.0, target_counts[split])
+                candidate_scores.append((score, fill_ratio, split))
+                split_counts[split] -= info["count"]
+                split_attack_counts[split].subtract(info["attack_counts"])
+                split_label_counts[split].subtract(info["label_counts"])
+
+            _, _, chosen = min(candidate_scores, key=lambda item: (item[0], item[1]))
+            assignment[info["unit"]] = chosen
+            split_counts[chosen] += info["count"]
+            split_attack_counts[chosen].update(info["attack_counts"])
+            split_label_counts[chosen].update(info["label_counts"])
+
+        result = {split: [] for split in SPLITS}
+        for info in infos:
+            result[assignment[info["unit"]]].extend(info["records"])
+
+        try:
+            validate_splits_for_training(result)
+            if not _split_has_required_attack_types(result, required_attacks):
+                raise ValueError(
+                    "balanced split is missing required attack types: "
+                    + ", ".join(sorted(required_attacks))
+                )
+            final_score = _balanced_split_score(
+                split_counts,
+                split_attack_counts,
+                split_label_counts,
+                target_counts=target_counts,
+                target_attack_counts=target_attack_counts,
+                target_label_counts=target_label_counts,
+                total_records=total_records,
+                total_attack_counts=total_attack_counts,
+                total_label_counts=total_label_counts,
+            )
+            if final_score < best_score:
+                best_score = final_score
+                best_assignment = assignment
+        except ValueError as exc:
+            last_error = exc
+
+    if best_assignment is None:
+        raise ValueError(
+            "Could not create an attack-type-aware leakage-safe split after 200 attempts. "
+            "Some attack types may have too few leakage-safe units for train/validation/test."
+        ) from last_error
+    return best_assignment
+
 def _split_groups(
     groups: list[int],
     labels: list[int],
@@ -468,50 +661,23 @@ def split_records(
     if validation_size <= 0 or test_size <= 0 or validation_size + test_size >= 1:
         raise ValueError("validation_size and test_size must be positive and sum to less than 1")
 
-    units, unit_labels, record_units = _leakage_safe_units(records)
+    units, _, record_units = _leakage_safe_units(records)
     if len(units) < 3:
         raise ValueError("At least three leakage-safe units are required for train/validation/test splitting")
 
-    last_error: Exception | None = None
-    for seed_offset in range(100):
-        seed = random_state + seed_offset
-        try:
-            train_val_units, test_units = _split_groups(
-                units,
-                unit_labels,
-                test_size=test_size,
-                random_state=seed,
-                split_name="test",
-            )
+    split_by_unit = _assign_units_balanced(
+        records,
+        record_units,
+        validation_size=validation_size,
+        test_size=test_size,
+        random_state=random_state,
+    )
 
-            unit_label_map = {unit: label for unit, label in zip(units, unit_labels)}
-            train_val_labels = [unit_label_map[unit] for unit in train_val_units]
-            val_ratio_inside_train_val = validation_size / (1.0 - test_size)
-            train_units, validation_units = _split_groups(
-                train_val_units,
-                train_val_labels,
-                test_size=val_ratio_inside_train_val,
-                random_state=seed,
-                split_name="validation",
-            )
-
-            split_by_unit = {}
-            split_by_unit.update({unit: "train" for unit in train_units})
-            split_by_unit.update({unit: "validation" for unit in validation_units})
-            split_by_unit.update({unit: "test" for unit in test_units})
-
-            result = {split: [] for split in SPLITS}
-            for record, unit in zip(records, record_units):
-                result[split_by_unit[unit]].append(record)
-            validate_splits_for_training(result)
-            return result
-        except ValueError as exc:
-            last_error = exc
-
-    raise ValueError(
-        "Could not create train/validation/test splits containing both labels after 100 seed attempts. "
-        "Add more leakage-safe units per class or adjust split sizes."
-    ) from last_error
+    result = {split: [] for split in SPLITS}
+    for record, unit in zip(records, record_units):
+        result[split_by_unit[unit]].append(record)
+    validate_splits_for_training(result)
+    return result
 
 def validate_splits_for_training(splits: dict[str, list[DetectorRecord]]) -> None:
     missing = [split for split in SPLITS if split not in splits]
@@ -648,4 +814,8 @@ def stage0_clean_and_split(
     write_report(cleaned_audit, output_root / "dataset_audit_report.json")
     write_report(leakage, output_root / "leakage_report.json")
     return report
+
+
+
+
 

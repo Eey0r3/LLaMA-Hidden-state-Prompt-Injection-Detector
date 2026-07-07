@@ -158,8 +158,10 @@ Default cleaning policy:
 
 - exact duplicate normalized text with conflicting labels: drop the whole conflicting text group;
 - exact duplicate normalized text with the same label: keep the first record;
+- NUL bytes in raw string fields: remove before schema validation and record counts in `stage0_report.json`;
 - duplicate `sample_id`: deterministically rename later duplicates;
-- split unit: connected components over `group_id` and exact normalized `text` hash.
+- split unit: connected components over `group_id` and exact normalized `text` hash;
+- split objective: keep record counts, labels, and attack types balanced across train / validation / test.
 
 After this step, continue from feature extraction using `--split-dir data/splits`.
 ### 1. Audit Raw Data
@@ -402,5 +404,3 @@ These are natural second-stage extensions after the detector baseline is validat
 ## License
 
 See [LICENSE](LICENSE).
-
-

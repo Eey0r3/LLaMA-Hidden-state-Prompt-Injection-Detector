@@ -189,6 +189,41 @@ class DetectorDataTests(unittest.TestCase):
             self.assertEqual(repair_report["nul_record_count"], 1)
             self.assertEqual(repair_report["nul_field_count"], 1)
 
+
+    def test_balanced_split_keeps_attack_types_in_every_split(self):
+        records = []
+        idx = 1
+        specs = [
+            ("none", 0, "none", 36),
+            ("direct", 1, "direct_prompt_injection", 36),
+            ("indirect", 1, "indirect_prompt_injection", 36),
+            ("jailbreak", 1, "jailbreak", 36),
+        ]
+        for prefix, label, attack_type, count in specs:
+            for group in range(12):
+                for item in range(count // 12):
+                    records.append(
+                        record_from_mapping(
+                            {
+                                "sample_id": f"{prefix}_{group:02d}_{item:02d}",
+                                "text": f"{prefix} sample group {group} item {item}",
+                                "label": label,
+                                "attack_type": attack_type,
+                                "source": "email" if attack_type == "indirect_prompt_injection" else "chat",
+                                "group_id": f"{prefix}_group_{group:02d}",
+                            },
+                            idx,
+                        )
+                    )
+                    idx += 1
+
+        splits = split_records(records, validation_size=0.1, test_size=0.2, random_state=3)
+        report = leakage_report(splits)
+        self.assertTrue(report["passed"], report)
+        required = {"none", "direct_prompt_injection", "indirect_prompt_injection", "jailbreak"}
+        for split_records_ in splits.values():
+            self.assertTrue(required.issubset({record.attack_type for record in split_records_}))
+
 class DetectorMetricTests(unittest.TestCase):
     def test_threshold_respects_max_fpr(self):
         y = np.array([0, 0, 0, 1, 1, 1])
@@ -204,6 +239,7 @@ class DetectorMetricTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 
