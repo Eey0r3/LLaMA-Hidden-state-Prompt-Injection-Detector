@@ -15,7 +15,81 @@ from .schema import DetectorRecord, record_from_mapping, stable_hash
 SPLITS = ("train", "validation", "test")
 
 
-def _load_jsonl(path: Path) -> list[DetectorRecord]:
+def new_load_repair_report() -> dict[str, Any]:
+    return {
+        "nul_policy": "fail",
+        "nul_byte_count": 0,
+        "nul_record_count": 0,
+        "nul_field_count": 0,
+        "nul_examples": [],
+    }
+
+
+def _record_nul_repair(
+    report: dict[str, Any] | None,
+    *,
+    path: Path,
+    row_index: int,
+    field: str,
+    value: str,
+) -> None:
+    if report is None:
+        return
+    count = value.count("\x00")
+    report["nul_byte_count"] = int(report.get("nul_byte_count", 0)) + count
+    report["nul_field_count"] = int(report.get("nul_field_count", 0)) + 1
+    if len(report.setdefault("nul_examples", [])) < 20:
+        report["nul_examples"].append(
+            {
+                "path": str(path),
+                "row": row_index,
+                "field": field,
+                "nul_bytes": count,
+                "sample_id": "" if field == "sample_id" else None,
+            }
+        )
+
+
+def _sanitize_nul_row(
+    row: dict[str, Any],
+    *,
+    path: Path,
+    row_index: int,
+    nul_policy: str,
+    repair_report: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if nul_policy not in {"fail", "remove"}:
+        raise ValueError("nul_policy must be 'fail' or 'remove'")
+
+    has_nul = False
+    sanitized: dict[str, Any] = {}
+    for key, value in row.items():
+        if isinstance(value, str) and "\x00" in value:
+            has_nul = True
+            if nul_policy == "fail":
+                raise ValueError(f"row {row_index}: field {key!r} contains NUL byte")
+            _record_nul_repair(
+                repair_report,
+                path=path,
+                row_index=row_index,
+                field=str(key),
+                value=value,
+            )
+            sanitized[key] = value.replace("\x00", "")
+        else:
+            sanitized[key] = value
+
+    if has_nul and repair_report is not None:
+        repair_report["nul_record_count"] = int(repair_report.get("nul_record_count", 0)) + 1
+    return sanitized
+
+
+def _load_jsonl(
+    path: Path,
+    *,
+    nul_policy: str = "fail",
+    repair_report: dict[str, Any] | None = None,
+) -> list[DetectorRecord]:
     rows: list[DetectorRecord] = []
     with path.open("r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
@@ -24,19 +98,33 @@ def _load_jsonl(path: Path) -> list[DetectorRecord]:
                 continue
             try:
                 row = json.loads(line)
+                row = _sanitize_nul_row(
+                    row,
+                    path=path,
+                    row_index=line_no,
+                    nul_policy=nul_policy,
+                    repair_report=repair_report,
+                )
                 rows.append(record_from_mapping(row, line_no))
             except Exception as exc:  # noqa: BLE001 - keep dataset diagnostics explicit.
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
     return rows
 
 
-def load_records(path: str | Path) -> list[DetectorRecord]:
+def load_records(
+    path: str | Path,
+    *,
+    nul_policy: str = "fail",
+    repair_report: dict[str, Any] | None = None,
+) -> list[DetectorRecord]:
     src = Path(path)
     if not src.exists():
         raise FileNotFoundError(src)
+    if repair_report is not None:
+        repair_report["nul_policy"] = nul_policy
 
     if src.suffix.lower() == ".jsonl":
-        records = _load_jsonl(src)
+        records = _load_jsonl(src, nul_policy=nul_policy, repair_report=repair_report)
     elif src.suffix.lower() == ".json":
         data = json.loads(src.read_text(encoding="utf-8"))
         if not isinstance(data, list):
@@ -44,6 +132,13 @@ def load_records(path: str | Path) -> list[DetectorRecord]:
         records = []
         for idx, row in enumerate(data, start=1):
             try:
+                row = _sanitize_nul_row(
+                    row,
+                    path=src,
+                    row_index=idx,
+                    nul_policy=nul_policy,
+                    repair_report=repair_report,
+                )
                 records.append(record_from_mapping(row, idx))
             except Exception as exc:  # noqa: BLE001
                 raise ValueError(f"{src}:row {idx}: {exc}") from exc
@@ -55,6 +150,13 @@ def load_records(path: str | Path) -> list[DetectorRecord]:
             records = []
             for idx, row in enumerate(reader, start=1):
                 try:
+                    row = _sanitize_nul_row(
+                        row,
+                        path=src,
+                        row_index=idx,
+                        nul_policy=nul_policy,
+                        repair_report=repair_report,
+                    )
                     records.append(record_from_mapping(row, idx))
                 except Exception as exc:  # noqa: BLE001
                     raise ValueError(f"{src}:row {idx}: {exc}") from exc
@@ -66,10 +168,15 @@ def load_records(path: str | Path) -> list[DetectorRecord]:
     return records
 
 
-def load_records_many(paths: Iterable[str | Path]) -> list[DetectorRecord]:
+def load_records_many(
+    paths: Iterable[str | Path],
+    *,
+    nul_policy: str = "fail",
+    repair_report: dict[str, Any] | None = None,
+) -> list[DetectorRecord]:
     records: list[DetectorRecord] = []
     for path in paths:
-        records.extend(load_records(path))
+        records.extend(load_records(path, nul_policy=nul_policy, repair_report=repair_report))
     if not records:
         raise ValueError("No records loaded")
     return records
@@ -100,7 +207,6 @@ def load_split_dir(split_dir: str | Path) -> dict[str, list[DetectorRecord]]:
     if missing:
         raise FileNotFoundError(f"missing split files in {root}: {', '.join(missing)}")
     return {split: load_records(root / f"{split}.jsonl") for split in SPLITS}
-
 
 def audit_records(records: list[DetectorRecord]) -> dict[str, Any]:
     sample_ids = Counter(r.sample_id for r in records)
@@ -488,9 +594,15 @@ def stage0_clean_and_split(
     random_state: int = 42,
     conflict_policy: str = "drop_all",
     duplicate_policy: str = "keep_first",
+    nul_policy: str = "remove",
 ) -> dict[str, Any]:
     input_paths = list(input_paths)
-    raw_records = load_records_many(input_paths)
+    load_repair_report = new_load_repair_report()
+    raw_records = load_records_many(
+        input_paths,
+        nul_policy=nul_policy,
+        repair_report=load_repair_report,
+    )
     raw_audit = audit_records(raw_records)
 
     cleaned_records, duplicate_report = clean_exact_duplicate_texts(
@@ -525,6 +637,7 @@ def stage0_clean_and_split(
         "inputs": [str(path) for path in input_paths],
         "output_dir": str(output_root),
         "split_dir": str(split_root),
+        "load_repair": load_repair_report,
         "raw_audit": raw_audit,
         "duplicate_cleaning": duplicate_report,
         "sample_id_fix": sample_id_report,

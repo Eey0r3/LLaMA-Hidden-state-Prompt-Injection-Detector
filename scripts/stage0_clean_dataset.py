@@ -39,6 +39,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--random-state", type=int, default=42)
     parser.add_argument(
+        "--nul-policy",
+        choices=["remove", "fail"],
+        default="remove",
+        help="How to handle NUL bytes found in raw string fields before schema validation.",
+    )
+    parser.add_argument(
         "--conflict-policy",
         choices=["drop_all", "fail"],
         default="drop_all",
@@ -64,6 +70,7 @@ def main() -> None:
         random_state=args.random_state,
         conflict_policy=args.conflict_policy,
         duplicate_policy=args.duplicate_policy,
+        nul_policy=args.nul_policy,
     )
     summary = {
         "clean_combined_csv": str(Path(args.output_dir) / "clean_combined.csv"),
@@ -73,6 +80,8 @@ def main() -> None:
         "dropped_conflict_records": report["duplicate_cleaning"]["dropped_conflict_records"],
         "dropped_duplicate_records": report["duplicate_cleaning"]["dropped_duplicate_records"],
         "renamed_sample_ids": report["sample_id_fix"]["renamed_record_count"],
+        "removed_nul_bytes": report["load_repair"]["nul_byte_count"],
+        "nul_repaired_records": report["load_repair"]["nul_record_count"],
         "splits": report["leakage_report"]["splits"],
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
