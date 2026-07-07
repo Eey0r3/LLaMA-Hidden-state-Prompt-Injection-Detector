@@ -126,7 +126,43 @@ Required fields:
 
 Run all commands from the repository root.
 
-### 0. Audit Raw Data
+### 0. Stage 0 Clean and Re-split Existing Train/Test Files
+
+If your dataset already has `train.csv` and `test.csv` from a random split, do not use them directly as the final paper-quality split. First merge, clean exact duplicate conflicts, and re-split with text-hash/group leakage protection:
+
+```bash
+python scripts/stage0_clean_dataset.py \
+  --input C:/Users/yangr/Downloads/train.csv \
+  --input C:/Users/yangr/Downloads/test.csv \
+  --output-dir data/stage0 \
+  --split-dir data/splits \
+  --validation-size 0.1 \
+  --test-size 0.2 \
+  --random-state 42
+```
+
+Outputs:
+
+```text
+data/stage0/clean_combined.csv
+data/stage0/clean_combined.jsonl
+data/stage0/stage0_report.json
+data/stage0/dataset_audit_report.json
+data/stage0/leakage_report.json
+data/splits/train.jsonl
+data/splits/validation.jsonl
+data/splits/test.jsonl
+```
+
+Default cleaning policy:
+
+- exact duplicate normalized text with conflicting labels: drop the whole conflicting text group;
+- exact duplicate normalized text with the same label: keep the first record;
+- duplicate `sample_id`: deterministically rename later duplicates;
+- split unit: connected components over `group_id` and exact normalized `text` hash.
+
+After this step, continue from feature extraction using `--split-dir data/splits`.
+### 1. Audit Raw Data
 
 ```bash
 python -m detector.cli audit-raw \
@@ -144,7 +180,7 @@ The audit checks:
 - groups containing multiple attack types;
 - label, attack type, and source distributions.
 
-### 1. Prepare Train / Validation / Test Splits
+### 2. Prepare Train / Validation / Test Splits
 
 ```bash
 python -m detector.cli prepare-data \
@@ -175,7 +211,7 @@ data/splits/leakage_report.json
 
 The split step requires each split to contain both normal and attack examples. It also fails if normalized exact text or `group_id` crosses split boundaries.
 
-### 2. Extract Hidden-state Features
+### 3. Extract Hidden-state Features
 
 ```bash
 python -m detector.cli extract \
@@ -232,7 +268,7 @@ norm_stats
 
 `delta_last_mean` is only one candidate feature. It is not treated as the only valid geometric assumption.
 
-### 3. Train and Select on Validation Only
+### 4. Train and Select on Validation Only
 
 ```bash
 python -m detector.cli train \
@@ -264,7 +300,7 @@ artifacts/reports/training_feature_shapes.json
 
 `best_config.json` records the selected feature, threshold, classifier settings, feature metadata, and `test_used_for_selection=false`.
 
-### 4. Final Locked Test Evaluation
+### 5. Final Locked Test Evaluation
 
 ```bash
 python -m detector.cli eval-test \
@@ -292,7 +328,7 @@ Reported metrics:
 - Average Precision
 - confusion matrix
 
-### 5. Inference
+### 6. Inference
 
 Single text:
 
@@ -366,3 +402,4 @@ These are natural second-stage extensions after the detector baseline is validat
 ## License
 
 See [LICENSE](LICENSE).
+
