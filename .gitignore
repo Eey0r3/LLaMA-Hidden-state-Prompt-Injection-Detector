@@ -1,31 +1,16 @@
 __pycache__/
-.cache
-*.log
 .env
 .envrc
 .venv
-env/
 venv/
-ENV/
-env.bak/
-venv.bak/
+env/
 run.sh
 *.deb
-config.py
-
-# Large generated artifacts
 artifacts/
-data/tensors/
-data/weights/
-weights/
+data/
 *.npy
 *.pth
-
-# Dataset/archive artifacts kept locally
 *.jsonl
 *.zip
-data/beir_datasets/
-archive/legacy_non_safeguard_20260330/data/beir_datasets/
-
-Detector_改良與最佳化計畫書.md
+data/
 

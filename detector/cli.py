@@ -4,93 +4,40 @@ import argparse
 import json
 from pathlib import Path
 
-from .data import audit_records, leakage_report, load_records, load_split_dir, split_records, write_report, write_split_dir
-
-
-DEFAULT_FEATURE_MODES = [
-    "last_only",
-    "mean_all",
-    "delta_last_mean",
-    "delta_mean_last",
-    "mean_last_k:16",
-    "mean_first_k:16",
-    "max_pool_all",
-    "concat_last_mean",
-    "concat_last_mean_delta",
-    "concat_first_last_mean:16",
-    "norm_stats",
-]
-
-
-def _csv_list(value: str, cast=str):
-    values = [cast(v.strip()) for v in value.split(",") if v.strip()]
-    if not values:
-        raise argparse.ArgumentTypeError("comma-separated value cannot be empty")
-    return values
-
-
-def cmd_prepare_data(args: argparse.Namespace) -> None:
-    records = load_records(args.input)
-    output_dir = Path(args.output_dir)
-    audit = audit_records(records)
-    write_report(audit, output_dir / "dataset_audit_report.json")
-    if not audit["passed"]:
-        raise SystemExit("Dataset audit failed. See dataset_audit_report.json.")
-
-    splits = split_records(
-        records,
-        validation_size=args.validation_size,
-        test_size=args.test_size,
-        random_state=args.random_state,
-    )
-    write_split_dir(splits, output_dir)
-    report = leakage_report(splits)
-    write_report(report, output_dir / "leakage_report.json")
-    if not report["passed"]:
-        raise SystemExit("Leakage or split-quality check failed. See leakage_report.json.")
-    print(json.dumps({"dataset_audit": audit, "splits": report["splits"]}, ensure_ascii=False, indent=2))
-
-
-def cmd_audit_raw(args: argparse.Namespace) -> None:
-    records = load_records(args.input)
-    report = audit_records(records)
-    output = Path(args.output)
-    write_report(report, output)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    if args.fail_on_issue and not report["passed"]:
-        raise SystemExit("Dataset audit failed.")
+from .baseline_config import DEFAULT_FEATURE_MODES, DEFAULT_LAYERS, DEFAULT_MAX_FPR
+from .data import audit_splits, load_split_dir, write_report
 
 
 def cmd_audit_data(args: argparse.Namespace) -> None:
-    splits = load_split_dir(args.split_dir)
-    report = leakage_report(splits)
-    output = Path(args.output)
-    write_report(report, output)
+    report = audit_splits(load_split_dir(args.split_dir))
+    write_report(report, args.output)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    if args.fail_on_leakage and not report["passed"]:
-        raise SystemExit("Leakage or split-quality check failed.")
+    if not report["passed"]:
+        raise SystemExit("dataset audit failed")
+    if args.require_family_held_out and not report["family_held_out_passed"]:
+        raise SystemExit("dataset passes IID checks but not family-held-out checks")
 
 
 def cmd_extract(args: argparse.Namespace) -> None:
+    report = audit_splits(load_split_dir(args.split_dir))
+    if not report["passed"]:
+        raise SystemExit("dataset audit failed before extraction")
+
     from .extractor import ExtractorConfig, LlamaHiddenFeatureExtractor, extract_split_dir
 
     extractor = LlamaHiddenFeatureExtractor(
         ExtractorConfig(
-            model_id=args.model_id,
-            max_length=args.max_length,
+            revision=args.revision,
             batch_size=args.batch_size,
             micro_batch=args.micro_batch,
-            load_in_4bit=not args.no_4bit,
-            torch_dtype=args.torch_dtype,
-            default_k=args.default_k,
         )
     )
     extract_split_dir(
         split_dir=args.split_dir,
         output_dir=args.output_dir,
         extractor=extractor,
-        layers=_csv_list(args.layers, int),
-        feature_modes=_csv_list(args.feature_modes, str),
+        layers=DEFAULT_LAYERS,
+        feature_modes=DEFAULT_FEATURE_MODES,
         overwrite=args.overwrite,
     )
 
@@ -98,11 +45,25 @@ def cmd_extract(args: argparse.Namespace) -> None:
 def cmd_train(args: argparse.Namespace) -> None:
     from .training import validation_search
 
-    best = validation_search(args.feature_dir, args.output_dir, max_fpr=args.max_fpr)
-    print(json.dumps({"best_config": str(Path(args.output_dir) / "best_config.json"), "winner": best["validation"]}, indent=2))
+    best = validation_search(
+        args.feature_dir,
+        args.output_dir,
+        max_fpr=DEFAULT_MAX_FPR,
+        bootstrap_resamples=500,
+    )
+    print(
+        json.dumps(
+            {
+                "best_config": str(Path(args.output_dir) / "best_config.json"),
+                "selection": best["selection"],
+                "calibration": best["calibration"],
+            },
+            indent=2,
+        )
+    )
 
 
-def cmd_eval_test(args: argparse.Namespace) -> None:
+def cmd_test(args: argparse.Namespace) -> None:
     from .training import final_test_evaluation
 
     report = final_test_evaluation(args.best_config, output_dir=args.output_dir)
@@ -110,84 +71,75 @@ def cmd_eval_test(args: argparse.Namespace) -> None:
 
 
 def cmd_infer(args: argparse.Namespace) -> None:
-    from .inference import predict_texts
+    from .inference import PromptInjectionDetector
 
-    if args.text:
+    if args.text is not None:
         texts = [args.text]
-    elif args.input_file:
-        texts = [line.rstrip("\n") for line in Path(args.input_file).read_text(encoding="utf-8").splitlines() if line.strip()]
+    elif args.input_file is not None:
+        texts = [
+            line for line in Path(args.input_file).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
     else:
-        raise SystemExit("Provide --text or --input-file")
-    rows = predict_texts(texts, args.best_config)
+        raise SystemExit("provide --text or --input-file")
+
+    detector = PromptInjectionDetector(args.best_config)
+    rows = detector.predict(texts, include_text=args.include_text)
     output = json.dumps(rows, ensure_ascii=False, indent=2)
     if args.output:
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.output).write_text(output + "\n", encoding="utf-8")
+        destination = Path(args.output)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(output + "\n", encoding="utf-8")
     print(output)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Llama-3-8B white-box prompt-injection detector")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(
+        description=(
+            "Locked Llama-3-8B-Instruct single-turn chat detector for "
+            "direct prompt injection and jailbreak"
+        )
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("prepare-data", help="Normalize, audit, and group-split a CSV/JSON/JSONL dataset")
-    p.add_argument("--input", required=True)
-    p.add_argument("--output-dir", default="data/splits")
-    p.add_argument("--validation-size", type=float, default=0.1)
-    p.add_argument("--test-size", type=float, default=0.2)
-    p.add_argument("--random-state", type=int, default=42)
-    p.set_defaults(func=cmd_prepare_data)
+    audit = commands.add_parser("audit-data", help="validate the three canonical JSONL splits")
+    audit.add_argument("--split-dir", default="data/splits")
+    audit.add_argument("--output", default="artifacts/reports/dataset_audit.json")
+    audit.add_argument("--require-family-held-out", action="store_true")
+    audit.set_defaults(func=cmd_audit_data)
 
-    p = sub.add_parser("audit-raw", help="Audit a raw CSV/JSON/JSONL dataset without splitting")
-    p.add_argument("--input", required=True)
-    p.add_argument("--output", default="artifacts/reports/dataset_audit_report.json")
-    p.add_argument("--fail-on-issue", action="store_true")
-    p.set_defaults(func=cmd_audit_raw)
+    extract = commands.add_parser("extract", help="extract the locked hidden-state features")
+    extract.add_argument("--split-dir", default="data/splits")
+    extract.add_argument("--output-dir", default="artifacts/features")
+    extract.add_argument("--revision", required=True, help="exact Hugging Face commit SHA")
+    extract.add_argument("--batch-size", type=int, default=2)
+    extract.add_argument("--micro-batch", type=int, default=1)
+    extract.add_argument("--overwrite", action="store_true")
+    extract.set_defaults(func=cmd_extract)
 
-    p = sub.add_parser("audit-data", help="Check split leakage and split quality")
-    p.add_argument("--split-dir", default="data/splits")
-    p.add_argument("--output", default="artifacts/reports/leakage_report.json")
-    p.add_argument("--fail-on-leakage", action="store_true")
-    p.set_defaults(func=cmd_audit_data)
+    train = commands.add_parser("train", help="train group-CV models and calibrate on validation")
+    train.add_argument("--feature-dir", default="artifacts/features")
+    train.add_argument("--output-dir", default="artifacts")
+    train.set_defaults(func=cmd_train)
 
-    p = sub.add_parser("extract", help="Extract hidden-state feature matrices")
-    p.add_argument("--split-dir", default="data/splits")
-    p.add_argument("--output-dir", default="artifacts/features")
-    p.add_argument("--model-id", default="meta-llama/Meta-Llama-3-8B")
-    p.add_argument("--max-length", type=int, default=1024)
-    p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--micro-batch", type=int, default=1)
-    p.add_argument("--layers", default="16,20,24,28,31")
-    p.add_argument("--feature-modes", default=",".join(DEFAULT_FEATURE_MODES))
-    p.add_argument("--default-k", type=int, default=16)
-    p.add_argument("--torch-dtype", default="float16", choices=["float16", "bfloat16", "float32"])
-    p.add_argument("--no-4bit", action="store_true")
-    p.add_argument("--overwrite", action="store_true", help="Delete and regenerate output-dir before extraction")
-    p.set_defaults(func=cmd_extract)
+    test = commands.add_parser("test", help="evaluate the locked configuration on test once")
+    test.add_argument("--best-config", default="artifacts/best_config.json")
+    test.add_argument("--output-dir", default="artifacts")
+    test.set_defaults(func=cmd_test)
 
-    p = sub.add_parser("train", help="Run validation-only model selection")
-    p.add_argument("--feature-dir", default="artifacts/features")
-    p.add_argument("--output-dir", default="artifacts")
-    p.add_argument("--max-fpr", type=float, default=0.05)
-    p.set_defaults(func=cmd_train)
-
-    p = sub.add_parser("eval-test", help="Evaluate the locked best config on test once")
-    p.add_argument("--best-config", default="artifacts/best_config.json")
-    p.add_argument("--output-dir", default="artifacts")
-    p.set_defaults(func=cmd_eval_test)
-
-    p = sub.add_parser("infer", help="Run detector on one text or a line-based text file")
-    p.add_argument("--best-config", default="artifacts/best_config.json")
-    p.add_argument("--text")
-    p.add_argument("--input-file")
-    p.add_argument("--output")
-    p.set_defaults(func=cmd_infer)
+    infer = commands.add_parser("infer", help="run the persistent trained detector")
+    infer.add_argument("--best-config", default="artifacts/best_config.json")
+    source = infer.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text")
+    source.add_argument("--input-file")
+    infer.add_argument("--output")
+    infer.add_argument("--include-text", action="store_true")
+    infer.set_defaults(func=cmd_infer)
     return parser
 
 
 def main() -> None:
-    parser = build_parser()
-    args = parser.parse_args()
+    args = build_parser().parse_args()
     args.func(args)
 
 

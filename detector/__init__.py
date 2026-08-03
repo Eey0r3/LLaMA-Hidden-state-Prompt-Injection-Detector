@@ -1,4 +1,4 @@
-"""White-box prompt-injection detector for Meta-Llama-3-8B."""
+"""Single-turn chat prompt-injection detector for Llama 3 Instruct."""
 
-__version__ = "0.1.0"
-EXTRACTOR_VERSION = "whitebox_hidden_feature_v1"
+__version__ = "0.2.0"
+EXTRACTOR_VERSION = "single_turn_chat_hidden_feature_v2"

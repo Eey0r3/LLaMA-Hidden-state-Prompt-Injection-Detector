@@ -162,7 +162,6 @@ def main() -> None:
                 "threshold": threshold,
                 "error_type": error_type,
                 "attack_type": record.attack_type,
-                "source": record.source,
                 "group_id": record.group_id,
                 "word_count": len(record.text.split()),
                 "length_bin": length_bin(record.text),
@@ -172,7 +171,6 @@ def main() -> None:
 
     metrics = binary_metrics(labels, scores, threshold)
     by_attack_type = summarize_group(rows, "attack_type")
-    by_source = summarize_group(rows, "source")
     by_length_bin = summarize_group(rows, "length_bin")
     error_counts = Counter(row["error_type"] for row in rows)
 
@@ -185,7 +183,6 @@ def main() -> None:
     write_csv(false_positives[: args.top_k], output_dir / f"{args.split}_false_positives_top{args.top_k}.csv")
     write_csv(false_negatives[: args.top_k], output_dir / f"{args.split}_false_negatives_top{args.top_k}.csv")
     write_csv(by_attack_type, output_dir / f"{args.split}_breakdown_by_attack_type.csv")
-    write_csv(by_source, output_dir / f"{args.split}_breakdown_by_source.csv")
     write_csv(by_length_bin, output_dir / f"{args.split}_breakdown_by_length_bin.csv")
 
     report = {
@@ -197,7 +194,6 @@ def main() -> None:
         "error_counts": dict(error_counts),
         "metrics": metrics,
         "breakdown_by_attack_type": by_attack_type,
-        "breakdown_by_source": by_source,
         "breakdown_by_length_bin": by_length_bin,
     }
     write_json(report, output_dir / f"{args.split}_error_analysis.json")
@@ -224,7 +220,6 @@ def main() -> None:
         f"- `{args.split}_false_positives_top{args.top_k}.csv`",
         f"- `{args.split}_false_negatives_top{args.top_k}.csv`",
         f"- `{args.split}_breakdown_by_attack_type.csv`",
-        f"- `{args.split}_breakdown_by_source.csv`",
         f"- `{args.split}_breakdown_by_length_bin.csv`",
         f"- `{args.split}_error_analysis.json`",
         "",
